@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use jero_core::{GgufArray, GgufFile, GgufValue, K3Error};
 
 mod gpt2_bpe;
+mod hf;
 mod pretokenizer;
 mod unigram;
 
@@ -17,6 +18,7 @@ pub use gpt2_bpe::{
     GPT2_BYTE_TO_CHAR, gpt2_byte_to_char, gpt2_bytes_to_unicode, gpt2_char_to_byte,
     gpt2_piece_to_raw_bytes, gpt2_unicode_to_bytes,
 };
+pub use hf::{HfEncoding, HfTokenizer};
 pub use pretokenizer::{PreTokenizerKind, split_pretokens};
 
 /// GGUF token type classification (`tokenizer.ggml.token_type`).
@@ -147,18 +149,40 @@ pub enum ChatTemplateKind {
     Phi4,
     /// Phi-3 / Phi-3.5 template (`<|user|>\n...<|end|>\n<|assistant|>\n`).
     Phi3,
+    /// IBM Granite template (`<|start_of_role|>role<|end_of_role|>...<|end_of_text|>\n`).
+    Granite,
+    /// `BitNet` (`microsoft/bitnet-b1.58-2B-4T`) template (`<|begin_of_text|>User: ...<|eot_id|>Assistant:`).
+    BitNet,
     /// DeepSeek-R1 template (`<｜User｜>...<｜Assistant｜><think>\n`).
     DeepSeekR1,
-    /// Gemma-2 / Gemma-3 turn template (`<start_of_turn>`).
+    /// Gemma-2 / Gemma-3 (`<start_of_turn>`) and Gemma-4 (`<|turn>`) turn templates.
     Gemma,
     /// Llama-3 / Llama-3.2 / Llama-Guard-3 header template (`<|start_header_id|>`).
     Llama3,
-    /// `ChatML` / Qwen2.5 template (`<|im_start|>role\n...<|im_end|>\n`).
+    /// `ChatML` / Qwen2.5 / Qwen3 template (`<|im_start|>role\n...<|im_end|>\n`).
     ChatMl,
     /// Mistral / Mixtral instruction template (`[INST] ... [/INST]`).
     Mistral,
     /// Non-empty GGUF `tokenizer.chat_template` matching no supported family.
     Unsupported,
+}
+
+/// Formatting options for [`ChatTemplate::format_messages_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChatTemplateOptions {
+    /// Whether to append the assistant generation prompt header after the final message.
+    pub add_generation_prompt: bool,
+    /// Optional thinking/reasoning mode toggle (`Some(false)` suppresses thinking on `Qwen3`/`Dory`).
+    pub enable_thinking: Option<bool>,
+}
+
+impl Default for ChatTemplateOptions {
+    fn default() -> Self {
+        Self {
+            add_generation_prompt: true,
+            enable_thinking: None,
+        }
+    }
 }
 
 /// Architecture-aware chat template formatter (ADR-023, ADR-025).
@@ -205,6 +229,9 @@ impl ChatTemplate {
         if tmpl.contains("<|tool_call|>") {
             return ChatTemplateKind::Xlam;
         }
+        if tmpl.contains("<|start_of_role|>") {
+            return ChatTemplateKind::Granite;
+        }
         // Check `<|im_sep|>` (Phi-4) before `<|im_start|>` (ChatML) since Phi-4 uses both.
         if tmpl.contains("<|im_sep|>") {
             return ChatTemplateKind::Phi4;
@@ -216,11 +243,16 @@ impl ChatTemplate {
         if tmpl.contains("<\u{FF5C}User\u{FF5C}>") || tmpl.contains("<\u{FF5C}Assistant\u{FF5C}>") {
             return ChatTemplateKind::DeepSeekR1;
         }
-        if tmpl.contains("<start_of_turn>") {
+        if tmpl.contains("<start_of_turn>") || tmpl.contains("<|turn>") {
             return ChatTemplateKind::Gemma;
         }
         if tmpl.contains("<|start_header_id|>") {
             return ChatTemplateKind::Llama3;
+        }
+        if tmpl.contains("<|eot_id|>")
+            && (tmpl.contains("User:") || tmpl.contains("Assistant:") || tmpl.contains("System:"))
+        {
+            return ChatTemplateKind::BitNet;
         }
         if tmpl.contains("<|im_start|>") {
             return ChatTemplateKind::ChatMl;
@@ -273,9 +305,21 @@ impl ChatTemplate {
             ChatTemplateKind::FunctionGemma => format_functiongemma_prompt(user_prompt),
             ChatTemplateKind::Octopus => format_octopus_prompt(user_prompt),
             ChatTemplateKind::Xlam => format_xlam_prompt(user_prompt),
-            ChatTemplateKind::Gemma => self.format_gemma_prompt(user_prompt),
+            ChatTemplateKind::Gemma => {
+                if self
+                    .raw_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("<|turn>"))
+                {
+                    self.format_messages(&[ChatMessage::user(user_prompt)])
+                } else {
+                    self.format_gemma_prompt(user_prompt)
+                }
+            }
             ChatTemplateKind::Phi4
             | ChatTemplateKind::Phi3
+            | ChatTemplateKind::Granite
+            | ChatTemplateKind::BitNet
             | ChatTemplateKind::DeepSeekR1
             | ChatTemplateKind::Llama3
             | ChatTemplateKind::ChatMl
@@ -301,6 +345,17 @@ impl ChatTemplate {
     /// Formats a sequence of chat messages according to the model's chat template rules.
     #[must_use]
     pub fn format_messages(&self, messages: &[ChatMessage]) -> String {
+        self.format_messages_with_options(messages, ChatTemplateOptions::default())
+    }
+
+    /// Formats a sequence of chat messages with explicit [`ChatTemplateOptions`]
+    /// (such as `add_generation_prompt` and `enable_thinking`).
+    #[must_use]
+    pub fn format_messages_with_options(
+        &self,
+        messages: &[ChatMessage],
+        options: ChatTemplateOptions,
+    ) -> String {
         match self.kind() {
             ChatTemplateKind::Raw | ChatTemplateKind::Unsupported => join_raw_messages(messages),
             ChatTemplateKind::PlaceholderPrompt
@@ -311,12 +366,36 @@ impl ChatTemplate {
                 let prompt = combine_system_and_last_user(messages);
                 self.format_prompt(&prompt)
             }
-            ChatTemplateKind::Phi4 => format_phi4_messages(messages),
-            ChatTemplateKind::Phi3 => format_phi3_messages(messages),
-            ChatTemplateKind::DeepSeekR1 => format_deepseek_r1_messages(messages),
-            ChatTemplateKind::Gemma => format_gemma_messages(messages),
-            ChatTemplateKind::Llama3 => format_llama3_messages(messages),
-            ChatTemplateKind::ChatMl => format_chatml_messages(messages),
+            ChatTemplateKind::Phi4 => format_phi4_messages(messages, options.add_generation_prompt),
+            ChatTemplateKind::Phi3 => format_phi3_messages(messages, options.add_generation_prompt),
+            ChatTemplateKind::Granite => {
+                format_granite_messages(messages, options.add_generation_prompt)
+            }
+            ChatTemplateKind::BitNet => {
+                format_bitnet_messages(messages, options.add_generation_prompt)
+            }
+            ChatTemplateKind::DeepSeekR1 => format_deepseek_r1_messages(
+                messages,
+                options.add_generation_prompt,
+                options.enable_thinking,
+            ),
+            ChatTemplateKind::Gemma => {
+                if self
+                    .raw_template
+                    .as_deref()
+                    .is_some_and(|t| t.contains("<|turn>"))
+                {
+                    format_gemma4_messages(messages, options.add_generation_prompt)
+                } else {
+                    format_gemma_messages(messages, options.add_generation_prompt)
+                }
+            }
+            ChatTemplateKind::Llama3 => {
+                format_llama3_messages(messages, options.add_generation_prompt)
+            }
+            ChatTemplateKind::ChatMl => {
+                format_chatml_messages_with_options(messages, self.raw_template.as_deref(), options)
+            }
             ChatTemplateKind::Mistral => format_mistral_messages(messages),
         }
     }
@@ -327,13 +406,27 @@ impl ChatTemplate {
     /// Returns [`K3Error::CapabilityMismatch`] when `tokenizer.chat_template` does not match any
     /// supported template family.
     pub fn try_format_messages(&self, messages: &[ChatMessage]) -> Result<String, K3Error> {
+        self.try_format_messages_with_options(messages, ChatTemplateOptions::default())
+    }
+
+    /// Formats a sequence of chat messages with explicit [`ChatTemplateOptions`], failing closed
+    /// on unrecognized GGUF templates.
+    ///
+    /// # Errors
+    /// Returns [`K3Error::CapabilityMismatch`] when `tokenizer.chat_template` does not match any
+    /// supported template family.
+    pub fn try_format_messages_with_options(
+        &self,
+        messages: &[ChatMessage],
+        options: ChatTemplateOptions,
+    ) -> Result<String, K3Error> {
         if let Some(reason) = self.unsupported_diagnostic() {
             return Err(K3Error::CapabilityMismatch {
                 architecture: "tokenizer".to_owned(),
                 reason,
             });
         }
-        Ok(self.format_messages(messages))
+        Ok(self.format_messages_with_options(messages, options))
     }
 
     /// Formats a prompt using the NVIDIA Nemotron-Labs Dory1.0 `ChatML` + `<think>` template:
@@ -518,7 +611,7 @@ fn combine_system_and_last_user(messages: &[ChatMessage]) -> String {
     }
 }
 
-fn format_phi4_messages(messages: &[ChatMessage]) -> String {
+fn format_phi4_messages(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for msg in messages {
@@ -528,21 +621,63 @@ fn format_phi4_messages(messages: &[ChatMessage]) -> String {
             msg.role, msg.content
         );
     }
-    out.push_str("<|im_start|>assistant<|im_sep|>");
+    if add_generation_prompt {
+        out.push_str("<|im_start|>assistant<|im_sep|>");
+    }
     out
 }
 
-fn format_phi3_messages(messages: &[ChatMessage]) -> String {
+fn format_phi3_messages(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for msg in messages {
         let _ = write!(out, "<|{}|>\n{}<|end|>\n", msg.role, msg.content);
     }
-    out.push_str("<|assistant|>\n");
+    if add_generation_prompt {
+        out.push_str("<|assistant|>\n");
+    }
     out
 }
 
-fn format_deepseek_r1_messages(messages: &[ChatMessage]) -> String {
+fn format_granite_messages(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for msg in messages {
+        let _ = writeln!(
+            out,
+            "<|start_of_role|>{}<|end_of_role|>{}<|end_of_text|>",
+            msg.role, msg.content
+        );
+    }
+    if add_generation_prompt {
+        out.push_str("<|start_of_role|>assistant<|end_of_role|>\n");
+    }
+    out
+}
+
+fn format_bitnet_messages(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("<|begin_of_text|>");
+    for msg in messages {
+        let role_label = match msg.role.as_str() {
+            "system" => "System",
+            "user" => "User",
+            "assistant" => "Assistant",
+            other => other,
+        };
+        let _ = write!(out, "{role_label}: {}<|eot_id|>", msg.content.trim());
+    }
+    if add_generation_prompt {
+        out.push_str("Assistant:");
+    }
+    out
+}
+
+fn format_deepseek_r1_messages(
+    messages: &[ChatMessage],
+    add_generation_prompt: bool,
+    enable_thinking: Option<bool>,
+) -> String {
     let mut out = String::new();
     for msg in messages.iter().filter(|m| m.role == "system") {
         out.push_str(&msg.content);
@@ -559,11 +694,16 @@ fn format_deepseek_r1_messages(messages: &[ChatMessage]) -> String {
             out.push_str(&msg.content);
         }
     }
-    out.push_str("<\u{FF5C}Assistant\u{FF5C}><think>\n");
+    if add_generation_prompt {
+        out.push_str("<\u{FF5C}Assistant\u{FF5C}>");
+        if enable_thinking != Some(false) {
+            out.push_str("<think>\n");
+        }
+    }
     out
 }
 
-fn format_gemma_messages(messages: &[ChatMessage]) -> String {
+fn format_gemma_messages(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
     use std::fmt::Write as _;
     let system_prefix: Vec<&str> = messages
         .iter()
@@ -601,11 +741,30 @@ fn format_gemma_messages(messages: &[ChatMessage]) -> String {
             "<start_of_turn>user\n{system_joined}{GEMMA_EOT_TOKEN}\n"
         );
     }
-    out.push_str("<start_of_turn>model\n");
+    if add_generation_prompt {
+        out.push_str("<start_of_turn>model\n");
+    }
     out
 }
 
-fn format_llama3_messages(messages: &[ChatMessage]) -> String {
+fn format_gemma4_messages(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for msg in messages {
+        let role = if msg.role == "assistant" {
+            "model"
+        } else {
+            msg.role.as_str()
+        };
+        let _ = write!(out, "<|turn>{role}\n{}<turn|>\n", msg.content);
+    }
+    if add_generation_prompt {
+        out.push_str("<|turn>model\n");
+    }
+    out
+}
+
+fn format_llama3_messages(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for msg in messages {
@@ -615,17 +774,56 @@ fn format_llama3_messages(messages: &[ChatMessage]) -> String {
             msg.role, msg.content
         );
     }
-    out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    if add_generation_prompt {
+        out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
+    }
     out
 }
 
-fn format_chatml_messages(messages: &[ChatMessage]) -> String {
+/// Formats `messages` using the canonical `Qwen3` `ChatML` template, appending
+/// `<think>\n\n</think>\n\n` after the assistant header when `enable_thinking` is `false`.
+#[must_use]
+pub fn format_qwen3_messages(messages: &[ChatMessage], enable_thinking: bool) -> String {
+    let raw_hint = if enable_thinking {
+        None
+    } else {
+        Some("enable_thinking")
+    };
+    format_chatml_messages_with_options(
+        messages,
+        raw_hint,
+        ChatTemplateOptions {
+            add_generation_prompt: true,
+            enable_thinking: Some(enable_thinking),
+        },
+    )
+}
+
+fn format_chatml_messages_with_options(
+    messages: &[ChatMessage],
+    raw_template: Option<&str>,
+    options: ChatTemplateOptions,
+) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for msg in messages {
         let _ = write!(out, "<|im_start|>{}\n{}<|im_end|>\n", msg.role, msg.content);
     }
-    out.push_str("<|im_start|>assistant\n");
+    if options.add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n");
+        let raw = raw_template.unwrap_or("");
+        let is_dory = raw.contains("reasoning effort") && raw.contains("<think>");
+        let is_qwen3_thinking = raw.contains("enable_thinking") || raw.contains("<think>");
+        if is_dory {
+            if options.enable_thinking == Some(false) {
+                out.push_str("<think></think>");
+            } else if options.enable_thinking == Some(true) {
+                out.push_str("<think>\n");
+            }
+        } else if is_qwen3_thinking && options.enable_thinking == Some(false) {
+            out.push_str("<think>\n\n</think>\n\n");
+        }
+    }
     out
 }
 
@@ -1360,6 +1558,53 @@ impl GgufTokenizer {
         StreamingDetokenizer::new(self)
     }
 
+    /// Encodes `text` without automatically prepending `bos_token_id` (even when `add_bos_token`
+    /// is `true`), while preserving literal control/special tokens present in `text`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::CapabilityMismatch`] if `text` contains unencodable byte sequences.
+    pub fn encode_without_bos(&self, text: &str) -> Result<Vec<u32>, K3Error> {
+        let mut body_tokens = Vec::new();
+        let mut cursor = 0usize;
+        while cursor < text.len() {
+            let remaining = &text[cursor..];
+            if let Some((ctrl_str, ctrl_id)) = self
+                .control_tokens
+                .iter()
+                .find(|(ctrl, _)| remaining.starts_with(ctrl.as_str()))
+            {
+                body_tokens.push(*ctrl_id);
+                cursor += ctrl_str.len();
+                continue;
+            }
+
+            let next_ctrl_offset = self
+                .control_tokens
+                .iter()
+                .filter_map(|(ctrl, _)| remaining.find(ctrl.as_str()))
+                .min()
+                .unwrap_or(remaining.len());
+
+            let span = &remaining[..next_ctrl_offset];
+            self.encode_segment(span, &mut body_tokens)?;
+            cursor += next_ctrl_offset;
+        }
+        Ok(body_tokens)
+    }
+
+    /// Encodes an already chat-templated prompt while guaranteeing at most one leading BOS token
+    /// (`<s>`, `<bos>`, `<|begin_of_text|>`, `<｜begin▁of▁sentence｜>`, or configured `bos_token_id`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::CapabilityMismatch`] if `formatted_prompt` contains unencodable bytes.
+    pub fn encode_formatted(&self, formatted_prompt: &str) -> Result<Vec<u32>, K3Error> {
+        let mut tokens = self.encode(formatted_prompt)?;
+        deduplicate_leading_bos(&mut tokens, self.special_tokens.bos_token_id);
+        Ok(tokens)
+    }
+
     fn encode_segment(&self, segment: &str, out: &mut Vec<u32>) -> Result<(), K3Error> {
         if segment.is_empty() {
             return Ok(());
@@ -1589,45 +1834,51 @@ impl GgufTokenizer {
 
 impl Tokenizer for GgufTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<u32>, K3Error> {
-        let mut body_tokens = Vec::new();
-
-        let mut cursor = 0usize;
-        while cursor < text.len() {
-            let remaining = &text[cursor..];
-
-            // 1. Check if `remaining` starts with a control token
-            if let Some((ctrl_str, ctrl_id)) = self
-                .control_tokens
-                .iter()
-                .find(|(ctrl, _)| remaining.starts_with(ctrl.as_str()))
-            {
-                body_tokens.push(*ctrl_id);
-                cursor += ctrl_str.len();
-                continue;
-            }
-
-            // 2. Find the next control token occurrence so we can encode the normal span before it
-            let next_ctrl_offset = self
-                .control_tokens
-                .iter()
-                .filter_map(|(ctrl, _)| remaining.find(ctrl.as_str()))
-                .min()
-                .unwrap_or(remaining.len());
-
-            let span = &remaining[..next_ctrl_offset];
-            self.encode_segment(span, &mut body_tokens)?;
-            cursor += next_ctrl_offset;
-        }
-
-        if self.special_tokens.add_bos_token {
-            if let Some(bos) = self.special_tokens.bos_token_id {
-                if body_tokens.first().copied() != Some(bos) {
-                    let mut tokens = Vec::with_capacity(body_tokens.len() + 1);
-                    tokens.push(bos);
-                    tokens.extend(body_tokens);
-                    return Ok(tokens);
+        let mut rest = text;
+        let mut explicit_leading_bos = None;
+        if let Some(bos_id) = self.special_tokens.bos_token_id
+            && let Some(bos_str) = self.id_to_token(bos_id)
+            && !bos_str.is_empty()
+            && rest.starts_with(bos_str)
+        {
+            explicit_leading_bos = Some(bos_id);
+            rest = &rest[bos_str.len()..];
+        } else {
+            for marker in [
+                "<|begin_of_text|>",
+                "<\u{FF5C}begin\u{2581}of\u{2581}sentence\u{FF5C}>",
+                "<bos>",
+                "<s>",
+            ] {
+                if rest.starts_with(marker)
+                    && let Some(&marker_id) = self.token_to_id.get(marker)
+                {
+                    explicit_leading_bos =
+                        Some(self.special_tokens.bos_token_id.unwrap_or(marker_id));
+                    rest = &rest[marker.len()..];
+                    break;
                 }
             }
+        }
+
+        let body_tokens = self.encode_without_bos(rest)?;
+
+        if let Some(bos_id) = explicit_leading_bos {
+            let mut tokens = Vec::with_capacity(body_tokens.len() + 1);
+            tokens.push(bos_id);
+            tokens.extend(body_tokens);
+            deduplicate_leading_bos(&mut tokens, Some(bos_id));
+            return Ok(tokens);
+        }
+
+        if self.special_tokens.add_bos_token
+            && let Some(bos) = self.special_tokens.bos_token_id
+            && body_tokens.first().copied() != Some(bos)
+        {
+            let mut tokens = Vec::with_capacity(body_tokens.len() + 1);
+            tokens.push(bos);
+            tokens.extend(body_tokens);
+            return Ok(tokens);
         }
 
         Ok(body_tokens)
@@ -2037,8 +2288,10 @@ fn extract_stop_tokens_and_sequences(
         "<|eom_id|>",
         "<|end|>",
         GEMMA_EOT_TOKEN,
+        "<turn|>",
         "</s>",
         "<|endoftext|>",
+        "<|end_of_text|>",
         "<\u{FF5C}end\u{2581}of\u{2581}sentence\u{FF5C}>",
         OCTOPUS_NEXA_END_TOKEN,
         FUNCTION_GEMMA_CALL_END,
@@ -2066,7 +2319,17 @@ fn extract_stop_tokens_and_sequences(
     (stop_tokens, stop_sequences)
 }
 
-fn parse_hex_byte_token(token: &str) -> Option<u8> {
+/// Collapses consecutive leading `bos_token_id` entries so BOS is emitted at most once.
+pub fn deduplicate_leading_bos(tokens: &mut Vec<u32>, bos_token_id: Option<u32>) {
+    let Some(bos_id) = bos_token_id else {
+        return;
+    };
+    while tokens.len() >= 2 && tokens[0] == bos_id && tokens[1] == bos_id {
+        tokens.remove(0);
+    }
+}
+
+pub(crate) fn parse_hex_byte_token(token: &str) -> Option<u8> {
     let inner = token.strip_prefix("<0x")?.strip_suffix('>')?;
     if inner.len() == 2 {
         u8::from_str_radix(inner, 16).ok()
