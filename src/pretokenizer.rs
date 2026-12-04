@@ -31,7 +31,7 @@ impl PreTokenizerKind {
             "qwen2" | "qwen2.5" | "qwen3" | "smollm" | "dorna-bpe" => Self::Qwen2,
             "deepseek-llm" | "deepseek-r1" | "deepseek-r1-qwen" | "deepseek-coder"
             | "deepseek-v3" | "deepseek3" => Self::DeepSeek,
-            "tekken" => Self::Tekken,
+            "tekken" | "pixtral" => Self::Tekken,
             _ => Self::DefaultGpt2,
         })
     }

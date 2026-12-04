@@ -1,6 +1,7 @@
 //! Score-weighted `SentencePiece` Unigram Viterbi dynamic programming encoder.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 
 use jero_core::K3Error;
 
@@ -231,4 +232,181 @@ fn first_unencodable_error(
             "unable to encode character '{ch}' (byte 0x{missing_byte:02X}) in segment '{raw_segment}'"
         ),
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpmSymbol {
+    start: usize,
+    end: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+    alive: bool,
+}
+
+impl SpmSymbol {
+    const fn byte_len(self) -> usize {
+        self.end - self.start
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SpmBigram {
+    left: usize,
+    right: usize,
+    score: f32,
+    merged_len: usize,
+}
+
+impl PartialEq for SpmBigram {
+    fn eq(&self, other: &Self) -> bool {
+        self.left == other.left
+            && self.right == other.right
+            && self.merged_len == other.merged_len
+            && self.score.to_bits() == other.score.to_bits()
+    }
+}
+
+impl Eq for SpmBigram {}
+
+impl Ord for SpmBigram {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Max-heap order matching `llama.cpp` `llm_bigram_spm::comparator`:
+        // higher `score` merges first; ties break by leftmost `left` symbol index.
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.left.cmp(&self.left))
+    }
+}
+
+impl PartialOrd for SpmBigram {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn try_push_spm_bigram(
+    text: &str,
+    symbols: &[SpmSymbol],
+    vocab: UnigramVocab<'_>,
+    left: Option<usize>,
+    right: Option<usize>,
+    queue: &mut BinaryHeap<SpmBigram>,
+) {
+    let (Some(l), Some(r)) = (left, right) else {
+        return;
+    };
+    let merged_len = symbols[l].byte_len() + symbols[r].byte_len();
+    let candidate = &text[symbols[l].start..symbols[r].end];
+    let Some(tok_id) = lookup_spm_token(vocab, candidate) else {
+        return;
+    };
+    let raw_score = usize::try_from(tok_id)
+        .ok()
+        .and_then(|idx| vocab.scores.get(idx).copied())
+        .filter(|score| score.is_finite())
+        .unwrap_or(f32::NEG_INFINITY);
+
+    queue.push(SpmBigram {
+        left: l,
+        right: r,
+        score: raw_score,
+        merged_len,
+    });
+}
+
+fn lookup_spm_token(vocab: UnigramVocab<'_>, piece: &str) -> Option<u32> {
+    let &tok_id = vocab.token_to_id.get(piece)?;
+    let tok_idx = usize::try_from(tok_id).ok()?;
+    let ttype = vocab
+        .token_types
+        .get(tok_idx)
+        .copied()
+        .unwrap_or(TokenType::Normal);
+    match ttype {
+        TokenType::Normal | TokenType::UserDefined => Some(tok_id),
+        _ => None,
+    }
+}
+
+/// Encodes `text` using `SentencePiece` BPE score-priority bigram merging (`LLAMA_VOCAB_TYPE_SPM`
+/// / `llm_tokenizer_spm_session`), falling back to `<0xXX>` byte tokens for uncovered scalars.
+///
+/// # Errors
+///
+/// Returns [`K3Error::CapabilityMismatch`] if an uncovered character lacks one or more required
+/// `<0xXX>` fallback byte tokens.
+pub(crate) fn encode_spm_bpe(
+    text: &str,
+    raw_segment: &str,
+    vocab: UnigramVocab<'_>,
+) -> Result<Vec<u32>, K3Error> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut symbols: Vec<SpmSymbol> = Vec::with_capacity(text.chars().count());
+    for (idx, (start, ch)) in text.char_indices().enumerate() {
+        let end = start + ch.len_utf8();
+        symbols.push(SpmSymbol {
+            start,
+            end,
+            prev: idx.checked_sub(1),
+            next: (end < text.len()).then_some(idx + 1),
+            alive: true,
+        });
+    }
+
+    let mut queue: BinaryHeap<SpmBigram> = BinaryHeap::with_capacity(symbols.len());
+    for i in 1..symbols.len() {
+        try_push_spm_bigram(text, &symbols, vocab, Some(i - 1), Some(i), &mut queue);
+    }
+
+    while let Some(bigram) = queue.pop() {
+        let l = bigram.left;
+        let r = bigram.right;
+        if !symbols[l].alive
+            || !symbols[r].alive
+            || symbols[l].next != Some(r)
+            || symbols[l].byte_len() + symbols[r].byte_len() != bigram.merged_len
+        {
+            continue;
+        }
+
+        symbols[l].end = symbols[r].end;
+        symbols[r].alive = false;
+        let after = symbols[r].next;
+        symbols[l].next = after;
+        if let Some(next_idx) = after {
+            symbols[next_idx].prev = Some(l);
+        }
+
+        try_push_spm_bigram(text, &symbols, vocab, symbols[l].prev, Some(l), &mut queue);
+        try_push_spm_bigram(text, &symbols, vocab, Some(l), symbols[l].next, &mut queue);
+    }
+
+    let mut out = Vec::with_capacity(symbols.len());
+    let mut cursor = Some(0usize);
+    while let Some(idx) = cursor {
+        let sym = symbols[idx];
+        let piece = &text[sym.start..sym.end];
+        if let Some(tok_id) = lookup_spm_token(vocab, piece) {
+            out.push(tok_id);
+        } else {
+            let fallback_ch = piece.chars().next().unwrap_or('\0');
+            for &byte in piece.as_bytes() {
+                let Some(byte_id) = vocab.byte_tokens[usize::from(byte)] else {
+                    return Err(K3Error::CapabilityMismatch {
+                        architecture: "tokenizer".to_owned(),
+                        reason: format!(
+                            "unable to encode character '{fallback_ch}' (byte 0x{byte:02X}) in segment '{raw_segment}'"
+                        ),
+                    });
+                };
+                out.push(byte_id);
+            }
+        }
+        cursor = sym.next;
+    }
+
+    Ok(out)
 }
