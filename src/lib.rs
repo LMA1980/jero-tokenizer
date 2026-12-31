@@ -385,7 +385,7 @@ impl ChatTemplate {
                     .as_deref()
                     .is_some_and(|t| t.contains("<|turn>"))
                 {
-                    format_gemma4_messages(messages, options.add_generation_prompt)
+                    format_gemma4_messages(messages, self.raw_template.as_deref(), options)
                 } else {
                     format_gemma_messages(messages, options.add_generation_prompt)
                 }
@@ -747,18 +747,36 @@ fn format_gemma_messages(messages: &[ChatMessage], add_generation_prompt: bool) 
     out
 }
 
-fn format_gemma4_messages(messages: &[ChatMessage], add_generation_prompt: bool) -> String {
+fn format_gemma4_messages(
+    messages: &[ChatMessage],
+    raw_template: Option<&str>,
+    options: ChatTemplateOptions,
+) -> String {
     use std::fmt::Write as _;
+    let supports_thinking = raw_template.is_some_and(|t| t.contains("<|think|>"));
+    let emit_think_header = supports_thinking && options.enable_thinking == Some(true);
+    let has_system_msg = messages
+        .first()
+        .is_some_and(|m| m.role == "system" || m.role == "developer");
     let mut out = String::new();
-    for msg in messages {
+    if emit_think_header && !has_system_msg {
+        out.push_str("<|turn>system\n<|think|>\n<turn|>\n");
+    }
+    for (idx, msg) in messages.iter().enumerate() {
         let role = if msg.role == "assistant" {
             "model"
+        } else if msg.role == "developer" {
+            "system"
         } else {
             msg.role.as_str()
         };
-        let _ = write!(out, "<|turn>{role}\n{}<turn|>\n", msg.content);
+        if idx == 0 && emit_think_header && role == "system" {
+            let _ = write!(out, "<|turn>system\n<|think|>\n{}<turn|>\n", msg.content);
+        } else {
+            let _ = write!(out, "<|turn>{role}\n{}<turn|>\n", msg.content);
+        }
     }
-    if add_generation_prompt {
+    if options.add_generation_prompt {
         out.push_str("<|turn>model\n");
     }
     out
@@ -812,7 +830,10 @@ fn format_chatml_messages_with_options(
     if options.add_generation_prompt {
         out.push_str("<|im_start|>assistant\n");
         let raw = raw_template.unwrap_or("");
-        let is_dory = raw.contains("reasoning effort") && raw.contains("<think>");
+        let is_dory = (raw.contains("reasoning effort")
+            || raw.contains("medium_effort")
+            || raw.contains("truncate_history_thinking"))
+            && raw.contains("<think>");
         let is_qwen3_thinking = raw.contains("enable_thinking") || raw.contains("<think>");
         if is_dory {
             if options.enable_thinking == Some(false) {
@@ -3800,5 +3821,76 @@ mod tests {
         assert_eq!(parts, tekken);
         assert!(parts.contains(&"3"));
         assert!(parts.contains(&"2"));
+    }
+
+    #[test]
+    fn test_gemma4_and_dory2_thinking_templates() {
+        let msgs = [ChatMessage {
+            role: "user".to_owned(),
+            content: "Explain borrow checking.".to_owned(),
+        }];
+        let gemma4_tpl = "{%- if enable_thinking -%}<|turn>system\n<|think|>\n<turn|>\n{%- endif -%}<|turn>user\n";
+        let g4_no_think = format_gemma4_messages(
+            &msgs,
+            Some(gemma4_tpl),
+            ChatTemplateOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+            },
+        );
+        assert!(!g4_no_think.contains("<|think|>"));
+        assert!(g4_no_think.ends_with("<|turn>model\n"));
+
+        let g4_think = format_gemma4_messages(
+            &msgs,
+            Some(gemma4_tpl),
+            ChatTemplateOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+            },
+        );
+        assert!(g4_think.starts_with("<|turn>system\n<|think|>\n<turn|>\n<|turn>user\n"));
+        assert!(g4_think.ends_with("<|turn>model\n"));
+
+        let msgs_with_sys = [
+            ChatMessage {
+                role: "system".to_owned(),
+                content: "Be concise.".to_owned(),
+            },
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "Hi".to_owned(),
+            },
+        ];
+        let g4_sys_think = format_gemma4_messages(
+            &msgs_with_sys,
+            Some(gemma4_tpl),
+            ChatTemplateOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+            },
+        );
+        assert!(g4_sys_think.starts_with("<|turn>system\n<|think|>\nBe concise.<turn|>\n"));
+
+        let dory2_tpl = "{%- set medium_effort = false -%}{%- set truncate_history_thinking = true -%}<think></think>";
+        let d2_no_think = format_chatml_messages_with_options(
+            &msgs,
+            Some(dory2_tpl),
+            ChatTemplateOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+            },
+        );
+        assert!(d2_no_think.ends_with("<|im_start|>assistant\n<think></think>"));
+
+        let d2_think = format_chatml_messages_with_options(
+            &msgs,
+            Some(dory2_tpl),
+            ChatTemplateOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(true),
+            },
+        );
+        assert!(d2_think.ends_with("<|im_start|>assistant\n<think>\n"));
     }
 }
